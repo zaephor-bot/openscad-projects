@@ -1,0 +1,72 @@
+# Shared OpenSCAD libraries consumed by everything in projects/.
+# `scripts/materialize` copies each entry's directory at a pinned commit into
+# .scad-libs/ so `use <name/file.scad>;` imports resolve. Field-by-field
+# reference: docs/DEPENDENCIES.md.
+#
+# `ref` is a branch for now; a later ticket tightens these to release tags.
+
+[[library]]
+name = "connectors"
+source = "https://github.com/Zaephor/openscad-libs.git"
+path = "libraries/connectors"
+ref = "main"
+
+[[library]]
+name = "drives"
+source = "https://github.com/Zaephor/openscad-libs.git"
+path = "libraries/drives"
+ref = "main"
+
+[[library]]
+name = "fans"
+source = "https://github.com/Zaephor/openscad-libs.git"
+path = "libraries/fans"
+ref = "main"
+
+[[library]]
+name = "heatset"
+source = "https://github.com/Zaephor/openscad-libs.git"
+path = "libraries/heatset"
+ref = "main"
+
+[[library]]
+name = "honeycomb"
+source = "https://github.com/Zaephor/openscad-libs.git"
+path = "libraries/honeycomb"
+ref = "main"
+
+[[library]]
+name = "keystone"
+source = "https://github.com/Zaephor/openscad-libs.git"
+path = "libraries/keystone"
+ref = "main"
+
+[[library]]
+name = "motherboards"
+source = "https://github.com/Zaephor/openscad-libs.git"
+path = "libraries/motherboards"
+ref = "main"
+
+[[library]]
+name = "pcie-bracket"
+source = "https://github.com/Zaephor/openscad-libs.git"
+path = "libraries/pcie-bracket"
+ref = "main"
+
+[[library]]
+name = "rack-support"
+source = "https://github.com/Zaephor/openscad-libs.git"
+path = "libraries/rack-support"
+ref = "main"
+
+[[library]]
+name = "rack10"
+source = "https://github.com/Zaephor/openscad-libs.git"
+path = "libraries/rack10"
+ref = "main"
+
+[[library]]
+name = "sbc"
+source = "https://github.com/Zaephor/openscad-libs.git"
+path = "libraries/sbc"
+ref = "main"

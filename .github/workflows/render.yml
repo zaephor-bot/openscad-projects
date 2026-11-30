@@ -1,0 +1,37 @@
+name: render
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSCAD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openscad xvfb
+      - name: Materialize pinned libraries
+        run: scripts/materialize --locked
+      - name: Render all projects
+        run: xvfb-run -a make render-all
+      - name: Commit changed renders
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          shopt -s nullglob
+          pngs=(projects/*/renders/*.png)
+          if [ "${#pngs[@]}" -eq 0 ]; then
+            echo "No renders."
+          else
+            git add "${pngs[@]}"
+            if git diff --cached --quiet; then
+              echo "No render changes."
+            else
+              git commit -m "chore: regenerate project renders [skip ci]"
+              git push
+            fi
+          fi

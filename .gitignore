@@ -1,0 +1,4 @@
+# Materialized library store (never commit)
+.scad-libs/
+# Local development library overrides
+scad.local.toml
