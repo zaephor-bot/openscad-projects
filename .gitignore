@@ -1,0 +1,13 @@
+# Materialized pinned libraries and their git cache (scripts/materialize)
+.scad-libs/
+.scad-depot/
+
+# Local dev overrides — never commit (see docs/DEPENDENCIES.md)
+scad.local.toml
+
+# Local scratch / working files
+.superpowers/
+docs/superpowers/
+
+# Python bytecode
+__pycache__/

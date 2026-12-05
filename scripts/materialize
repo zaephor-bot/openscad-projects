@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""Materialize pinned OpenSCAD libraries into .scad-libs/.
+
+Reads scad.toml (manifest), resolves each entry to a commit, archives the
+library folder from the pinned commit, and copies it into .scad-libs/<name>/
+so `use <name/file.scad>` lines resolve with OPENSCADPATH=.scad-libs.
+scad.lock records each resolved commit plus a content hash; --locked refuses
+to run when the manifest and the lock disagree.
+
+Modes:
+  (default)      resolve refs, refresh scad.lock when content changes
+  --locked       trust only scad.lock (CI); fail naming any stale entry
+  --offline      never touch the network; serve everything from .scad-depot/
+                 and scad.local.toml after a first online run
+
+scad.local.toml (gitignored) may point any library at a local checkout for
+development; local overrides carry no SHA pin and never touch scad.lock.
+
+Python 3.11+ standard library only. Format docs: docs/DEPENDENCIES.md.
+"""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+
+if sys.version_info < (3, 11):
+    sys.exit("scripts/materialize requires Python 3.11+ (for tomllib)")
+import tomllib  # noqa: E402  (kept after the version guard for a clean error)
+
+NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+LIBS_DIR = ".scad-libs"
+DEPOT_ENV = "SCAD_DEPOT_DIR"
+DEPOT_DIR = ".scad-depot"
+MANIFEST = "scad.toml"
+LOCAL_FILE = "scad.local.toml"
+LOCK_FILE = "scad.lock"
+LOCK_VERSION = 1
+
+
+class MaterializeError(Exception):
+    pass
+
+
+def err(msg):
+    raise MaterializeError(msg)
+
+
+# --- content hashing -------------------------------------------------------
+# A tree's hash covers every file (sorted by relative POSIX path):
+#   sha256( join("\n", [f"{sha256(file_bytes)}  {rel_path}", ...]) + "\n" )
+# Rendered as "sha256:<hexdigest>" in scad.lock.
+def canonical_hash(files):
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        h.update(f"{hashlib.sha256(files[rel]).hexdigest()}  {rel}\n".encode())
+    return "sha256:" + h.hexdigest()
+
+
+def dir_files(root):
+    files = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and not p.is_symlink():
+            files[p.relative_to(root).as_posix()] = p.read_bytes()
+        elif p.is_symlink():
+            err(f"unexpected symlink in {root}: {p}")
+    return files
+
+
+# --- config loading --------------------------------------------------------
+def load_toml(path, what):
+    if not path.is_file():
+        return None
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        err(f"{what} is not valid TOML: {e}")
+
+
+def load_manifest(root):
+    doc = load_toml(root / MANIFEST, MANIFEST)
+    if not isinstance(doc, dict):
+        err(f"missing or empty {MANIFEST}")
+    default_repo = doc.get("repo")
+    if not isinstance(default_repo, str) or not default_repo:
+        err(f"{MANIFEST}: top-level 'repo' (default source repository URL) is required")
+    default_ref = doc.get("ref", "main")
+    libs = doc.get("library")
+    if not isinstance(libs, list) or not libs:
+        err(f"{MANIFEST}: at least one [[library]] entry is required")
+    seen = set()
+    entries = []
+    for lib in libs:
+        if not isinstance(lib, dict):
+            err(f"{MANIFEST}: [[library]] entries must be tables")
+        name = lib.get("name")
+        if not isinstance(name, str) or not NAME_RE.match(name):
+            err(f"{MANIFEST}: bad or missing 'name' (got {name!r}); must match {NAME_RE.pattern}")
+        if name in seen:
+            err(f"{MANIFEST}: duplicate library name '{name}'")
+        seen.add(name)
+        path = lib.get("path")
+        if not isinstance(path, str) or not path or path.startswith("/"):
+            err(f"{name}: bad or missing 'path' (got {path!r}); must be repo-relative")
+        parts = path.split("/")
+        if any(p in ("", ".", "..") for p in parts):
+            err(f"{name}: 'path' must be a plain repo-relative folder (got {path!r})")
+        entries.append({
+            "name": name,
+            "path": path,
+            "repo": lib.get("repo") or default_repo,
+            "ref": lib.get("ref") or default_ref,
+        })
+    return entries
+
+
+def load_local_overrides(root, entries):
+    doc = load_toml(root / LOCAL_FILE, LOCAL_FILE)
+    if doc is None:
+        return {}
+    known = {e["name"] for e in entries}
+    overrides = {}
+    for lib in doc.get("library", []):
+        if not isinstance(lib, dict):
+            err(f"{LOCAL_FILE}: [[library]] entries must be tables")
+        name = lib.get("name")
+        local = lib.get("local")
+        if not isinstance(name, str) or not isinstance(local, str) or not local:
+            err(f"{LOCAL_FILE}: each entry needs 'name' and 'local'")
+        if name not in known:
+            err(f"{LOCAL_FILE}: override for unknown library '{name}' (not in {MANIFEST})")
+        if name in overrides:
+            err(f"{LOCAL_FILE}: duplicate override for '{name}'")
+        path = (root / local).resolve()
+        if not path.is_dir():
+            err(f"{LOCAL_FILE}: {name}: local path does not exist or is not a folder: {path}")
+        overrides[name] = path
+    return overrides
+
+
+def load_lock(root):
+    doc = load_toml(root / LOCK_FILE, LOCK_FILE)
+    if doc is None:
+        return None
+    if doc.get("lock_version") != LOCK_VERSION:
+        err(f"{LOCK_FILE}: unsupported or missing lock_version (regenerate with scripts/materialize)")
+    entries = {}
+    for e in doc.get("entry", []):
+        if not isinstance(e, dict):
+            err(f"{LOCK_FILE}: malformed [[entry]]")
+        name = e.get("name")
+        if not isinstance(name, str):
+            err(f"{LOCK_FILE}: [[entry]] missing 'name'")
+        for key in ("repo", "path", "ref", "commit", "hash"):
+            if not isinstance(e.get(key), str) or not e[key]:
+                err(f"{LOCK_FILE}: entry '{name}' missing '{key}'")
+        entries[name] = e
+    return entries
+
+
+# --- git plumbing ----------------------------------------------------------
+def depot_path(root):
+    base = os.environ.get(DEPOT_ENV) or (root / DEPOT_DIR)
+    return pathlib.Path(base)
+
+
+def run_git(args, check=True, capture=True):
+    p = subprocess.run(["git", *args], capture_output=capture, text=True)
+    if check and p.returncode != 0:
+        detail = (p.stderr or p.stdout or "").strip()
+        err(f"git {' '.join(args[:3])} failed: {detail}")
+    return p
+
+
+def depot_for(root, url, allow_network):
+    """Bare clone cache for url. Network is touched only when allow_network."""
+    depot = depot_path(root) / (hashlib.sha256(url.encode()).hexdigest()[:16] + ".git")
+    if depot.is_dir():
+        if allow_network:
+            p = run_git(["-C", str(depot), "fetch", "--prune", "--quiet", "origin",
+                         "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"],
+                        check=False)
+            if p.returncode != 0:
+                detail = (p.stderr or "").strip().splitlines()
+                print(f"materialize: warning: fetch failed ({detail[-1] if detail else p.returncode}); "
+                      f"using cached objects in {depot.name}", file=sys.stderr)
+        return depot
+    if not allow_network:
+        err(f"--offline: no local cache for {url} ({depot}); run scripts/materialize online first")
+    depot.parent.mkdir(parents=True, exist_ok=True)
+    print(f"materialize: cloning {url} -> {depot.name} (first run)")
+    run_git(["clone", "--quiet", "--bare", url, str(depot)])
+    return depot
+
+
+def resolve_commit(depot, ref):
+    if re.fullmatch(r"[0-9a-f]{40}", ref):
+        if run_git(["-C", str(depot), "cat-file", "-e", f"{ref}^{{commit}}"], check=False).returncode != 0:
+            err(f"commit {ref} not found in local cache; run scripts/materialize online to fetch it")
+        return ref
+    p = run_git(["-C", str(depot), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], check=False)
+    if p.returncode != 0:
+        err(f"cannot resolve ref '{ref}' in local cache; run scripts/materialize online to fetch it")
+    return p.stdout.strip()
+
+
+def archive_tree(depot, commit, path, label):
+    p = subprocess.run(
+        ["git", "-C", str(depot), "archive", "--format=tar", commit, "--", path],
+        capture_output=True,
+    )
+    if p.returncode != 0:
+        err(f"{label}: git archive {commit} -- {path} failed: {p.stderr.decode(errors='replace').strip()}")
+    prefix = path.rstrip("/") + "/"
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(p.stdout)) as tf:
+        for m in tf.getmembers():
+            if not m.isfile():
+                continue
+            name = m.name[2:] if m.name.startswith("./") else m.name
+            if not name.startswith(prefix):
+                continue
+            files[name[len(prefix):]] = tf.extractfile(m).read()
+    if not files:
+        err(f"{label}: no files under '{path}' at {commit[:12]}")
+    return files
+
+
+# --- writing ---------------------------------------------------------------
+def write_files(dest, files, label):
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.mkdir()
+    for rel, data in files.items():
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    print(f"materialize: {label}: wrote {len(files)} file(s) -> {dest.relative_to(ROOT)}")
+
+
+def materialize_plan(dest, files, label):
+    """Write only when the destination differs; report the outcome."""
+    if dest.is_dir() and canonical_hash(dir_files(dest)) == canonical_hash(files):
+        print(f"materialize: {label}: up to date")
+        return False
+    write_files(dest, files, label)
+    return True
+
+
+# --- lock serialization ----------------------------------------------------
+def toml_str(s):
+    return json.dumps(s)  # basic string, TOML-compatible escaping
+
+
+def dump_lock(root, entries, manifest_order):
+    lines = [
+        "# scad.lock — generated by scripts/materialize; do not edit by hand.",
+        "# Format and workflow: docs/DEPENDENCIES.md",
+        f"lock_version = {LOCK_VERSION}",
+        "",
+    ]
+    by_name = {e["name"]: e for e in entries}
+    for name in manifest_order:
+        e = by_name.get(name)
+        if e is None:
+            continue  # locally overridden or unresolved: no pin recorded
+        lines += [
+            "[[entry]]",
+            f"name = {toml_str(e['name'])}",
+            f"repo = {toml_str(e['repo'])}",
+            f"path = {toml_str(e['path'])}",
+            f"ref = {toml_str(e['ref'])}",
+            f"commit = {toml_str(e['commit'])}",
+            f"hash = {toml_str(e['hash'])}",
+            "",
+        ]
+    return "\n".join(lines)
+
+
+def persist_lock(root, lock_entries, manifest_order):
+    text = dump_lock(root, lock_entries, manifest_order)
+    target = root / LOCK_FILE
+    if target.is_file() and target.read_text() == text:
+        return False
+    target.write_text(text)
+    print(f"materialize: updated {LOCK_FILE}")
+    return True
+
+
+# --- main ------------------------------------------------------------------
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Materialize pinned OpenSCAD libraries into .scad-libs/.")
+    ap.add_argument("--locked", action="store_true",
+                    help="CI mode: trust only scad.lock; fail naming any stale entry")
+    ap.add_argument("--offline", action="store_true",
+                    help="never touch the network; use .scad-depot/ and scad.local.toml only")
+    args = ap.parse_args(argv)
+    if args.locked and args.offline:
+        err("--locked and --offline are mutually exclusive")
+
+    root = ROOT
+    entries = load_manifest(root)
+    overrides = load_local_overrides(root, entries)
+    lock = load_lock(root)
+    libs_dir = root / LIBS_DIR
+    pinned = [e for e in entries if e["name"] not in overrides]
+
+    # Depot setup + commit resolution (skipped entirely under --offline).
+    depots = {}
+    commits = {}
+    if not args.offline:
+        for e in pinned:
+            if e["repo"] not in depots:
+                depots[e["repo"]] = depot_for(root, e["repo"], allow_network=True)
+            depot = depots[e["repo"]]
+            commits[e["name"]] = (
+                lock[e["name"]]["commit"] if args.locked and lock and e["name"] in lock
+                else resolve_commit(depot, e["ref"])
+            )
+
+    # Build plans and verify before writing anything.
+    plans = []  # (name, dest, files, commit or None)
+    stale = []
+    for e in entries:
+        name = e["name"]
+        dest = libs_dir / name
+        if name in overrides:
+            plans.append((name, dest, dir_files(overrides[name]), None))
+            continue
+        if args.offline:
+            if not lock or name not in lock:
+                err(f"--offline: no lock entry for '{name}'; run scripts/materialize online first")
+            e_commit = lock[name]["commit"]
+            depot = depot_for(root, e["repo"], allow_network=False)
+            files = archive_tree(depot, e_commit, e["path"], name)
+            if canonical_hash(files) != lock[name]["hash"]:
+                stale.append(f"{name}: content hash differs from {LOCK_FILE} "
+                             f"(expected {lock[name]['hash'][:19]}…)")
+            plans.append((name, dest, files, e_commit))
+            continue
+        if args.locked:
+            if not lock:
+                stale.append(f"{name}: {LOCK_FILE} missing (manifest changed? run scripts/materialize)")
+                continue
+            le = lock.get(name)
+            if le is None:
+                stale.append(f"{name}: no lock entry — manifest edited without lock refresh")
+                continue
+            if (le["repo"], le["path"], le["ref"]) != (e["repo"], e["path"], e["ref"]):
+                stale.append(f"{name}: manifest (repo/path/ref) differs from lock entry")
+                continue
+            files = archive_tree(depots[e["repo"]], le["commit"], e["path"], name)
+            got = canonical_hash(files)
+            if got != le["hash"]:
+                stale.append(f"{name}: content at locked commit hashes to {got[:19]}… "
+                             f"but {LOCK_FILE} records {le['hash'][:19]}…")
+            plans.append((name, dest, files, le["commit"]))
+            continue
+        # default mode
+        commit = commits[name]
+        files = archive_tree(depots[e["repo"]], commit, e["path"], name)
+        plans.append((name, dest, files, commit))
+
+    if args.locked and lock:
+        for name in lock:
+            if name not in {e["name"] for e in entries}:
+                stale.append(f"{name}: lock entry has no manifest entry (removed from {MANIFEST}?)")
+    if stale:
+        for s in stale:
+            print(f"materialize: STALE {s}", file=sys.stderr)
+        err(f"--locked: {len(stale)} stale entr{'y' if len(stale) == 1 else 'ies'}; "
+            f"run scripts/materialize to refresh {LOCK_FILE}")
+
+    # Execute.
+    changed = 0
+    new_lock = {k: dict(v) for k, v in (lock or {}).items()}
+    for name, dest, files, commit in plans:
+        if materialize_plan(dest, files, name):
+            changed += 1
+        if commit is not None:
+            e = next(x for x in entries if x["name"] == name)
+            new_lock[name] = {"name": name, "repo": e["repo"], "path": e["path"],
+                              "ref": e["ref"], "commit": commit, "hash": canonical_hash(files)}
+        else:
+            print(f"materialize: {name}: local override ({overrides[name]}) — no SHA pin recorded")
+
+    if not args.locked and not args.offline:
+        persist_lock(root, list(new_lock.values()), [e["name"] for e in entries])
+
+    skipped = len(plans) - changed
+    print(f"materialize: done — {changed} written, {skipped} already up to date, "
+          f"{len(overrides)} local override(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except MaterializeError as e:
+        print(f"materialize: error: {e}", file=sys.stderr)
+        sys.exit(1)

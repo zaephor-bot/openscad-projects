@@ -1,0 +1,52 @@
+# Pinned shared OpenSCAD libraries consumed by projects/.
+#
+# scripts/materialize resolves each entry to a commit, records it in
+# scad.lock, and copies the folder into .scad-libs/<name>/ (gitignored).
+# Field-by-field format and workflows: docs/DEPENDENCIES.md
+
+repo = "https://github.com/Zaephor/openscad-libs.git"
+ref = "main"
+
+[[library]]
+name = "connectors"
+path = "libraries/connectors"
+
+[[library]]
+name = "drives"
+path = "libraries/drives"
+
+[[library]]
+name = "fans"
+path = "libraries/fans"
+
+[[library]]
+name = "heatset"
+path = "libraries/heatset"
+
+[[library]]
+name = "honeycomb"
+path = "libraries/honeycomb"
+
+[[library]]
+name = "keystone"
+path = "libraries/keystone"
+
+[[library]]
+name = "motherboards"
+path = "libraries/motherboards"
+
+[[library]]
+name = "pcie-bracket"
+path = "libraries/pcie-bracket"
+
+[[library]]
+name = "rack-support"
+path = "libraries/rack-support"
+
+[[library]]
+name = "rack10"
+path = "libraries/rack10"
+
+[[library]]
+name = "sbc"
+path = "libraries/sbc"
