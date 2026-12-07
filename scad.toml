@@ -1,0 +1,72 @@
+# Shared OpenSCAD libraries consumed by the printable projects.
+#
+# Every entry resolves inside `repo` at `ref`; scripts/materialize copies
+# `<path>/` from the resolved commit into `.scad-libs/<name>/` and records the
+# resolution in scad.lock.  Commit scad.lock whenever this file changes.
+# Field-by-field reference: docs/DEPENDENCIES.md
+
+[[library]]
+name = "connectors"
+repo = "https://github.com/Zaephor/openscad-libs.git"
+ref = "main"
+path = "libraries/connectors"
+
+[[library]]
+name = "drives"
+repo = "https://github.com/Zaephor/openscad-libs.git"
+ref = "main"
+path = "libraries/drives"
+
+[[library]]
+name = "fans"
+repo = "https://github.com/Zaephor/openscad-libs.git"
+ref = "main"
+path = "libraries/fans"
+
+[[library]]
+name = "heatset"
+repo = "https://github.com/Zaephor/openscad-libs.git"
+ref = "main"
+path = "libraries/heatset"
+
+[[library]]
+name = "honeycomb"
+repo = "https://github.com/Zaephor/openscad-libs.git"
+ref = "main"
+path = "libraries/honeycomb"
+
+[[library]]
+name = "keystone"
+repo = "https://github.com/Zaephor/openscad-libs.git"
+ref = "main"
+path = "libraries/keystone"
+
+[[library]]
+name = "motherboards"
+repo = "https://github.com/Zaephor/openscad-libs.git"
+ref = "main"
+path = "libraries/motherboards"
+
+[[library]]
+name = "pcie-bracket"
+repo = "https://github.com/Zaephor/openscad-libs.git"
+ref = "main"
+path = "libraries/pcie-bracket"
+
+[[library]]
+name = "rack-support"
+repo = "https://github.com/Zaephor/openscad-libs.git"
+ref = "main"
+path = "libraries/rack-support"
+
+[[library]]
+name = "rack10"
+repo = "https://github.com/Zaephor/openscad-libs.git"
+ref = "main"
+path = "libraries/rack10"
+
+[[library]]
+name = "sbc"
+repo = "https://github.com/Zaephor/openscad-libs.git"
+ref = "main"
+path = "libraries/sbc"

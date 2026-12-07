@@ -1,0 +1,10 @@
+# Materialized library store (scripts/materialize) and its git cache
+.scad-libs/
+.scad-cache/
+
+# Local development overrides (see docs/DEPENDENCIES.md)
+scad.local.toml
+
+# Local scratch / working files
+.superpowers/
+docs/superpowers/

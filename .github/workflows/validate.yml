@@ -1,0 +1,20 @@
+name: validate
+on:
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSCAD + xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openscad xvfb
+      - name: Materialize pinned libraries
+        run: python3 scripts/materialize --locked
+      - name: Run conventions + compile check
+        run: |
+          export OPENSCADPATH="$GITHUB_WORKSPACE/.scad-libs"
+          xvfb-run -a make check
+      - name: Run tooling tests
+        run: make test

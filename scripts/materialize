@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Materialize the pinned OpenSCAD libraries into .scad-libs/.
+
+Reads scad.toml (manifest) and scad.lock (pinned resolutions) and copies each
+library's subtree from its source repo into .scad-libs/<name>/, so that
+`use <name/name.scad>` lines resolve via OPENSCADPATH (scripts/openscad.sh).
+Standard library only (Python 3.11+, tomllib); git is the only external tool.
+
+Modes:
+  scripts/materialize             resolve manifest refs against the remote,
+                                  refresh scad.lock
+  scripts/materialize --offline   no network: resolve refs from the local git
+                                  cache only (needs one earlier online run)
+  scripts/materialize --locked    CI mode: use only the commits recorded in
+                                  scad.lock, verify content hashes, never
+                                  rewrite the lock; scad.local.toml overrides
+                                  are ignored (with a warning)
+
+Local development overrides live in scad.local.toml (gitignored):
+
+  [fans]
+  path = "/home/me/openscad-libs/fans"
+
+Run `scripts/materialize` (no flags) to apply them; --locked ignores them.
+See docs/DEPENDENCIES.md for the manifest and lock formats.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+from io import BytesIO
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MANIFEST = ROOT / "scad.toml"
+LOCK = ROOT / "scad.lock"
+LOCAL = ROOT / "scad.local.toml"
+LIBS = ROOT / ".scad-libs"
+CACHE = ROOT / ".scad-cache"
+
+REQUIRED_FIELDS = ("name", "repo", "ref", "path")
+NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+class MaterializeError(Exception):
+    """Fatal error; message goes to stderr and the script exits 1."""
+
+
+def die(msg: str) -> None:
+    raise MaterializeError(msg)
+
+
+def warn(msg: str) -> None:
+    print(f"materialize: warning: {msg}", file=sys.stderr)
+
+
+def run_git(*args: str, cwd: Path | None = None) -> str:
+    if shutil.which("git") is None:
+        die("git is required but not on PATH")
+    proc = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        die(f"git {' '.join(args)} failed: {detail}")
+    return proc.stdout.strip()
+
+
+def load_toml(path: Path, what: str) -> dict:
+    if not path.is_file():
+        die(f"{what} not found: {path}")
+    try:
+        with path.open("rb") as fh:
+            return tomllib.load(fh)
+    except tomllib.TOMLDecodeError as exc:
+        die(f"{what} is not valid TOML: {exc}")
+
+
+def parse_manifest() -> list[dict]:
+    data = load_toml(MANIFEST, "scad.toml")
+    entries = data.get("library")
+    if not isinstance(entries, list) or not entries:
+        die("scad.toml must define a non-empty [[library]] array")
+    seen: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            die("scad.toml [[library]] entries must be tables")
+        missing = [f for f in REQUIRED_FIELDS if not isinstance(entry.get(f), str) or not entry[f]]
+        if missing:
+            die(f"scad.toml [[library]] entry missing or empty field(s): {', '.join(missing)}")
+        name = entry["name"]
+        if not NAME_RE.match(name):
+            die(f"scad.toml: invalid library name '{name}' (must match {NAME_RE.pattern})")
+        if name in seen:
+            die(f"duplicate library name in scad.toml: '{name}'")
+        seen.add(name)
+        path = entry["path"]
+        if path.startswith("/") or ".." in Path(path).parts:
+            die(f"scad.toml: path for '{name}' must be repo-relative, got '{path}'")
+    return entries
+
+
+def parse_lock() -> dict[str, dict]:
+    data = load_toml(LOCK, "scad.lock")
+    entries = data.get("library")
+    if not isinstance(entries, list) or not entries:
+        die("scad.lock must define a non-empty [[library]] array")
+    lock: dict[str, dict] = {}
+    for entry in entries:
+        name = entry.get("name")
+        if not isinstance(name, str) or not name:
+            die("scad.lock [[library]] entry missing 'name'")
+        if name in lock:
+            die(f"duplicate name in scad.lock: '{name}'")
+        lock[name] = entry
+    return lock
+
+
+def parse_local() -> dict[str, str]:
+    if not LOCAL.is_file():
+        return {}
+    data = load_toml(LOCAL, "scad.local.toml")
+    overrides: dict[str, str] = {}
+    for name, table in data.items():
+        if not isinstance(table, dict) or not isinstance(table.get("path"), str) or not table["path"]:
+            die(f"scad.local.toml: [{name}] must set a path")
+        overrides[name] = table["path"]
+    return overrides
+
+
+def cache_dir(repo: str) -> Path:
+    return CACHE / re.sub(r"[^A-Za-z0-9._-]", "-", repo)
+
+
+def ensure_clone(repo: str, offline: bool) -> Path:
+    """Return a local git clone of `repo`, updated unless --offline."""
+    cdir = cache_dir(repo)
+    if not cdir.is_dir():
+        if offline:
+            die(f"--offline: no cached clone of {repo}; run scripts/materialize once online first")
+        CACHE.mkdir(parents=True, exist_ok=True)
+        run_git("clone", repo, str(cdir))
+    elif not offline:
+        run_git("fetch", "--prune", "origin", cwd=cdir)
+    return cdir
+
+
+def resolve_commit(cdir: Path, repo: str, ref: str) -> str:
+    """Resolve a manifest ref to a full commit SHA (no network: remote-tracking)."""
+    if COMMIT_RE.match(ref):
+        return ref
+    try:
+        return run_git("rev-parse", f"refs/remotes/origin/{ref}", cwd=cdir)
+    except MaterializeError:
+        die(f"cannot resolve ref '{ref}' of {repo} from the local cache "
+            f"({cdir.name}); run scripts/materialize online to refresh it")
+
+
+def materialize_tree(cdir: Path, name: str, commit: str, path: str) -> Path:
+    """Copy <path>/ at <commit> from the cached clone into .scad-libs/<name>/."""
+    proc = subprocess.run(
+        ["git", "archive", "--format=tar", commit, "--", path],
+        cwd=cdir, capture_output=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).decode(errors="replace").strip()
+        die(f"'{name}': cannot read '{path}' at commit {commit[:12]}: {detail}")
+    LIBS.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".tmp-{name}-", dir=LIBS))
+    try:
+        with tarfile.open(fileobj=BytesIO(proc.stdout)) as tar:
+            try:
+                tar.extractall(staging, filter="data")
+            except TypeError:  # stock Python 3.11.0..3.11.3: no filter parameter
+                tar.extractall(staging)
+        staged = staging / path
+        if not staged.is_dir() or not any(staged.iterdir()):
+            die(f"'{name}': '{path}' is empty or missing at commit {commit[:12]}")
+        dest = LIBS / name
+        if dest.exists():
+            shutil.rmtree(dest)
+        staged.rename(dest)
+        return dest
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def tree_hash(directory: Path) -> str:
+    """sha256 over the tree: for every file in sorted relative-path order,
+    hash the POSIX path, a NUL byte, and the file's content digest."""
+    digest = hashlib.sha256()
+    for f in sorted(p for p in directory.rglob("*") if p.is_file()):
+        rel = f.relative_to(directory).as_posix()
+        file_digest = hashlib.sha256()
+        with f.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 16), b""):
+                file_digest.update(chunk)
+        digest.update(rel.encode())
+        digest.update(b"\0")
+        digest.update(file_digest.digest())
+    return "sha256:" + digest.hexdigest()
+
+
+def apply_override(name: str, path: str) -> None:
+    src = Path(path)
+    if not src.is_dir():
+        die(f"scad.local.toml override for '{name}': no such folder: {path}")
+    dest = LIBS / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        shutil.rmtree(dest)
+    shutil.copytree(src, dest)
+
+
+def write_lock(resolved: list[dict]) -> None:
+    lines = [
+        "# Generated by scripts/materialize -- do not edit by hand.",
+        "# Refresh with `scripts/materialize` (no flags), then commit.",
+        "# Format: docs/DEPENDENCIES.md",
+        "",
+    ]
+    for entry in resolved:
+        lines.append("[[library]]")
+        for field in REQUIRED_FIELDS + ("commit", "hash"):
+            lines.append(f'{field} = "{entry[field]}"')
+        lines.append("")
+    LOCK.write_text("\n".join(lines))
+
+
+def check_locked(entries: list[dict], lock: dict[str, dict]) -> None:
+    """Verify the lock is a fresh resolution of the manifest; die naming the stale entry."""
+    for entry in entries:
+        name = entry["name"]
+        pinned = lock.get(name)
+        if pinned is None:
+            die(f"stale lock entry: '{name}' is in scad.toml but not in scad.lock "
+                "(run scripts/materialize to refresh scad.lock)")
+        for field in ("repo", "ref", "path"):
+            if pinned.get(field) != entry[field]:
+                die(f"stale lock entry: '{name}' — scad.toml has {field}='{entry[field]}' "
+                    f"but scad.lock was resolved with {field}='{pinned.get(field)}' "
+                    "(run scripts/materialize to refresh scad.lock)")
+    for name in sorted(set(lock) - {e["name"] for e in entries}):
+        die(f"stale lock entry: '{name}' is in scad.lock but not in scad.toml "
+            "(run scripts/materialize to refresh scad.lock)")
+
+
+def main() -> int:
+    if sys.version_info < (3, 11):
+        die("Python 3.11+ required")
+    ap = argparse.ArgumentParser(description="Materialize pinned libraries into .scad-libs/.")
+    ap.add_argument("--locked", action="store_true",
+                    help="use only commits recorded in scad.lock and verify hashes (CI)")
+    ap.add_argument("--offline", action="store_true",
+                    help="use only the local git cache; no network")
+    args = ap.parse_args()
+
+    entries = parse_manifest()
+    overrides = parse_local()
+    unknown = sorted(set(overrides) - {e["name"] for e in entries})
+    for name in unknown:
+        warn(f"scad.local.toml overrides '{name}', which is not in scad.toml — ignored")
+
+    if args.locked:
+        lock = parse_lock()
+        check_locked(entries, lock)
+        for entry in entries:
+            name = entry["name"]
+            if name in overrides:
+                warn(f"ignoring scad.local.toml override for '{name}' under --locked")
+            pinned = lock[name]
+            cdir = ensure_clone(entry["repo"], args.offline)
+            dest = materialize_tree(cdir, name, pinned["commit"], entry["path"])
+            actual = tree_hash(dest)
+            if actual != pinned.get("hash"):
+                die(f"'{name}': content hash mismatch — scad.lock records "
+                    f"{pinned.get('hash')} but materialized tree hashes to {actual}")
+            print(f"locked '{name}' @ {pinned['commit'][:12]} ({actual[:17]}…)")
+        print(f"OK: {len(entries)} libraries verified at their pinned commits")
+        return 0
+
+    resolved = []
+    for entry in entries:
+        name = entry["name"]
+        cdir = ensure_clone(entry["repo"], args.offline)
+        commit = resolve_commit(cdir, entry["repo"], entry["ref"])
+        dest = materialize_tree(cdir, name, commit, entry["path"])
+        hash_ = tree_hash(dest)
+        resolved.append({**entry, "commit": commit, "hash": hash_})
+        print(f"materialized '{name}' @ {commit[:12]} ({hash_[:17]}…)")
+    write_lock(resolved)
+    for name, path in overrides.items():
+        if name in {e["name"] for e in entries}:
+            apply_override(name, path)
+            print(f"'{name}': applied local override {path} (no commit pin)")
+    print(f"OK: {len(resolved)} libraries materialized; scad.lock written")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except MaterializeError as exc:
+        print(f"materialize: error: {exc}", file=sys.stderr)
+        sys.exit(1)
